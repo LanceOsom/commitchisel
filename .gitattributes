@@ -1,0 +1,6 @@
+# Keep text scripts and configs LF-normalized across platforms.
+*.py text eol=lf
+*.toml text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.md text eol=lf

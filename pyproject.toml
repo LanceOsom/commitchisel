@@ -1,0 +1,64 @@
+[build-system]
+requires = []
+build-backend = "_build_backend"
+backend-path = ["."]
+
+[project]
+name = "commitchisel"
+version = "0.1.0"
+description = "Portable, local-first, stdlib-only verification and Code Mode toolkit for AI coding agents."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+commitchisel = "commitchisel.cli:main"
+commitchisel-receipt = "commitchisel.receipt:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Test this checkout, not any installed copy.
+pythonpath = [".", "examples/fictional_demo"]
+markers = [
+    "slow: slow or end-to-end tests; the gate runs them only for slow_for files",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "W"]
+
+[tool.commitchisel.gate]
+fallback = "full"
+shards = 4
+slow_for = [
+    "commitchisel/repo_guard.py",
+    "commitchisel/auditor.py",
+    "commitchisel/checks.py",
+    "commitchisel/runner.py",
+    "commitchisel/gate.py",
+    "commitchisel/hooks.py",
+]
+
+[tool.commitchisel.gate.tests]
+"_build_backend.py" = ["tests/test_packaging.py"]
+"commitchisel/__init__.py" = ["tests/test_core.py"]
+"commitchisel/__main__.py" = ["tests/test_core.py"]
+"commitchisel/cli.py" = ["tests/test_core.py", "tests/test_hooks.py"]
+"commitchisel/mapper.py" = ["tests/test_core.py"]
+"commitchisel/handoff.py" = ["tests/test_core.py", "tests/test_agent_hooks.py"]
+"commitchisel/repo_guard.py" = ["tests/test_core.py", "tests/test_gate.py"]
+"commitchisel/hooks.py" = ["tests/test_hooks.py"]
+"commitchisel/gate.py" = ["tests/test_gate.py", "tests/test_hooks.py"]
+"commitchisel/receipt.py" = ["tests/test_receipt.py"]
+"commitchisel/agent_hooks/__init__.py" = ["tests/test_agent_hooks.py"]
+"commitchisel/agent_hooks/post_edit_ruff.py" = ["tests/test_agent_hooks.py"]
+"commitchisel/agent_hooks/session_start.py" = ["tests/test_agent_hooks.py"]
+"commitchisel/agent_hooks/stop_audit.py" = ["tests/test_agent_hooks.py"]
