@@ -1,0 +1,42 @@
+name: CommitChisel AI Diff Review (Dry-Run Candidate)
+on:
+  workflow_run:
+    workflows: ["CommitChisel CI"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commitchisel-ai-review-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  dry-run-preflight:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          token: ''
+      - name: Dry-run trusted trigger preflight (zero API calls, zero secrets)
+        env:
+          REPO_FULL_NAME: ${{ github.repository }}
+          OWNER_LOGIN: ${{ github.repository_owner }}
+          WORKFLOW_RUN_NAME: ${{ github.event.workflow_run.name }}
+          WORKFLOW_RUN_EVENT: ${{ github.event.workflow_run.event }}
+          WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          WORKFLOW_RUN_ACTOR: ${{ github.event.workflow_run.actor.login }}
+        run: |
+          python .github/ai-review/reviewer.py --ci-metadata-only --dry-run >> "$GITHUB_STEP_SUMMARY"
