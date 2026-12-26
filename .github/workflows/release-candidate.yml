@@ -1,0 +1,151 @@
+name: Release candidate
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commitchisel-release-candidate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/commitchisel-ci.yml
+
+  candidate:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          token: ''
+      - name: Build stdlib wheel, sdist, smoke-install, and SHA256SUMS
+        id: build
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python - <<'EOF'
+          import hashlib
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import tomllib
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path.cwd()))
+          import _build_backend
+
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          version = data["project"]["version"]
+          ref_name = os.environ["REF_NAME"]
+          ref_type = os.environ["REF_TYPE"]
+          head_sha = os.environ["HEAD_SHA"]
+
+          if ref_type == "tag":
+              expected_tag = f"v{version}"
+              if ref_name != expected_tag:
+                  raise SystemExit(
+                      f"Tag mismatch: tag {ref_name!r} does not match pyproject.toml version {expected_tag!r}"
+                  )
+              label = re.sub(r"[^A-Za-z0-9._-]", "_", ref_name)
+          else:
+              label = f"manual-{head_sha[:10]}"
+
+          dist = Path("dist")
+          if dist.exists():
+              shutil.rmtree(dist)
+          dist.mkdir()
+
+          whl_name = _build_backend.build_wheel(str(dist))
+          sdist_name = _build_backend.build_sdist(str(dist))
+
+          # Verify sdist required files
+          stem = f"commitchisel-{version}"
+          required_sdist = {
+              f"{stem}/PKG-INFO",
+              f"{stem}/LICENSE",
+              f"{stem}/NOTICE",
+              f"{stem}/pyproject.toml",
+          }
+          with tarfile.open(dist / sdist_name, "r:gz") as tf:
+              members = set(tf.getnames())
+          missing = sorted(required_sdist - members)
+          if missing:
+              raise SystemExit(f"sdist missing required files: {missing}")
+
+          # Smoke-install built wheel in isolated venv
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          venv_dir = runner_temp / "smoke-venv"
+          if venv_dir.exists():
+              shutil.rmtree(venv_dir)
+          subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+          bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+          v_python = str(bin_dir / "python")
+          v_cli = str(bin_dir / "commitchisel")
+          v_receipt = str(bin_dir / "commitchisel-receipt")
+
+          subprocess.run(
+              [v_python, "-m", "pip", "install", "--no-deps", "--no-index", str(dist / whl_name)],
+              check=True,
+          )
+          ver_out = subprocess.run([v_cli, "--version"], check=True, capture_output=True, text=True)
+          if version not in ver_out.stdout.strip():
+              raise SystemExit(
+                  f"Unexpected commitchisel --version output: {ver_out.stdout!r} (expected {version!r})"
+              )
+          subprocess.run([v_receipt, "--help"], check=True, capture_output=True, text=True)
+          print(f"Smoke install verified: {ver_out.stdout.strip()}")
+
+          candidates = sorted(p for p in dist.iterdir() if p.is_file())
+          lines = []
+          for p in candidates:
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {p.name}")
+          sums_path = dist / "SHA256SUMS.txt"
+          sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+          # Re-verify written checksums
+          for line in sums_path.read_text(encoding="utf-8").splitlines():
+              expected, fname = line.split("  ", 1)
+              actual = hashlib.sha256((dist / fname).read_bytes()).hexdigest()
+              if actual != expected:
+                  raise SystemExit(f"SHA256 mismatch for {fname}: {actual} != {expected}")
+          print(sums_path.read_text(encoding="utf-8"), end="")
+
+          gh_output = os.environ.get("GITHUB_OUTPUT")
+          if gh_output:
+              with open(gh_output, "a", encoding="utf-8", newline="\n") as fh:
+                  fh.write(f"label={label}\n")
+          EOF
+      - name: Attest candidate build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+      - name: Upload release candidate artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: commitchisel-release-candidate-${{ steps.build.outputs.label }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
