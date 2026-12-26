@@ -10,7 +10,6 @@ existing unrelated ``core.hooksPath``, and chains any pre-existing repo-local
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import sys
 from pathlib import Path
@@ -202,6 +201,53 @@ def _make_executable(path: Path) -> None:
         pass
 
 
+def _linked(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def _managed_state(path: Path) -> tuple[bool, str]:
+    """Inspect existing ownership before any operation can write or remove files."""
+    try:
+        directory = path.lstat()
+    except FileNotFoundError:
+        return False, ""
+    except OSError:
+        return False, "cannot inspect managed hooks directory"
+    if _linked(directory) or not stat.S_ISDIR(directory.st_mode):
+        return True, "managed hooks path is not a regular directory"
+
+    allowed = {MARKER_FILE, "pre-commit", *PASSTHROUGH_HOOKS}
+    try:
+        marker = path / MARKER_FILE
+        info = marker.lstat()
+        if (_linked(info) or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or info.st_size != len(b"commitchisel\n")
+                or marker.read_bytes() != b"commitchisel\n"):
+            return True, "managed hooks directory has no valid ownership marker"
+        for child in path.iterdir():
+            info = child.lstat()
+            if (child.name not in allowed or _linked(info)
+                    or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                return True, "managed hooks directory contains unrelated or linked content"
+            if child.name != MARKER_FILE:
+                # Recognize our generated shims, not arbitrary files with familiar names.
+                with child.open("rb") as handle:
+                    handle.readline(512)
+                    label = handle.readline(512)
+                expected = (
+                    b"# CommitChisel repo-local pre-commit hook (LF-only, managed).\n"
+                    if child.name == "pre-commit"
+                    else f"# CommitChisel pass-through for {child.name} ".encode()
+                )
+                if not label.startswith(expected):
+                    return True, "managed hooks directory contains an unrecognized hook"
+    except OSError:
+        return True, "managed hooks directory has no verifiable ownership or contents"
+    return True, ""
+
+
 def install_hooks(
     repo_path: str | os.PathLike[str] = ".",
     *,
@@ -233,8 +279,16 @@ def install_hooks(
     shebang = _python_shebang(python_exe)
     fallback = _package_parent()
 
-    managed_dir.mkdir(parents=True, exist_ok=True)
-    (managed_dir / MARKER_FILE).write_text("commitchisel\n", encoding="utf-8", newline="\n")
+    present, problem = _managed_state(managed_dir)
+    if problem:
+        return False, f"HOOKS: FAIL\n{problem}; refusing to overwrite"
+    if not present:
+        # A concurrent creator must not be silently adopted.
+        try:
+            managed_dir.mkdir()
+        except OSError:
+            return False, "HOOKS: FAIL\ncannot create owned hooks directory"
+        (managed_dir / MARKER_FILE).write_text("commitchisel\n", encoding="utf-8", newline="\n")
 
     pre_commit = managed_dir / "pre-commit"
     pre_commit.write_bytes(_render_pre_commit(shebang, fallback))
@@ -275,13 +329,25 @@ def uninstall_hooks(repo_path: str | os.PathLike[str] = ".") -> tuple[bool, str]
                 f"repo-local core.hooksPath points to {existing!r}, not CommitChisel; "
                 "refusing to modify unrelated hooks configuration",
             )
+    present, problem = _managed_state(managed_dir)
+    if problem:
+        return False, f"HOOKS: FAIL\n{problem}; refusing to remove"
+    if existing:
+        if not present:
+            return False, "HOOKS: FAIL\nmanaged hooks directory is missing; ownership unverified"
         rc, err = git(repo_root, "config", "--local", "--unset", "core.hooksPath")
         if rc != 0:
             return False, f"HOOKS: FAIL\ncannot unset repo-local core.hooksPath: {err}"
 
     removed_dir = False
-    if managed_dir.is_dir() and (managed_dir / MARKER_FILE).is_file():
-        shutil.rmtree(managed_dir)
+    if present:
+        # Never recursively delete the directory: an unexpected concurrent file stays intact.
+        try:
+            for name in ("pre-commit", *PASSTHROUGH_HOOKS, MARKER_FILE):
+                (managed_dir / name).unlink(missing_ok=True)
+            managed_dir.rmdir()
+        except OSError:
+            return False, "HOOKS: FAIL\nmanaged hooks removal incomplete; unrelated content preserved"
         removed_dir = True
 
     if not existing and not removed_dir:
