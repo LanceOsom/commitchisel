@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Manila
+    open-pull-requests-limit: 1
+    # Group compatible version updates; review major upgrades separately.
+    allow:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-patch", "version-update:semver-minor"]
+    groups:
+      actions-compatible-version-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [patch, minor]
