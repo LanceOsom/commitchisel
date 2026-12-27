@@ -11,6 +11,8 @@ coding agents.
 - **Multi-agent parity**: one repo-local Git pre-commit gate shared across
   Codex, Claude Code, OpenCode, Antigravity, and plain CLI workflows.
 
+![CommitChisel audit flags a staged breakpoint, the repo-local hook is installed, and the commit is blocked](assets/commitchisel-demo.gif)
+
 ## Quickstart
 
 Install into an isolated virtual environment (works offline; no build
