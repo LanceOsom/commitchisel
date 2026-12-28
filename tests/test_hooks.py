@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -167,3 +169,94 @@ def test_live_git_commit_chains_repo_local_pre_commit_and_post_commit(tmp_path: 
     p_ok = _commit(repo, "ok.py", "def ok() -> int:\n    return 2\n")
     assert p_ok.returncode == 0, p_ok.stdout + p_ok.stderr
     assert marker.read_text(encoding="utf-8") == "chained"
+
+
+
+def test_unmarked_managed_directory_preserves_hooks_and_config(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    managed = repo / ".git" / hooks.MANAGED_DIRNAME
+    managed.mkdir()
+    user_hook = managed / "pre-commit"
+    user_hook.write_bytes(b"synthetic user hook")
+    ok, msg = hooks.install_hooks(repo)
+    assert not ok and "ownership" in msg
+    assert user_hook.read_bytes() == b"synthetic user hook"
+    assert not (managed / hooks.MARKER_FILE).exists()
+    assert _git(repo, "config", "--local", "--get", "core.hooksPath").returncode != 0
+
+    assert _git(repo, "config", "--local", "core.hooksPath", managed.as_posix()).returncode == 0
+    ok, msg = hooks.uninstall_hooks(repo)
+    assert not ok and "ownership" in msg
+    assert user_hook.read_bytes() == b"synthetic user hook"
+    assert _git(repo, "config", "--local", "--get", "core.hooksPath").stdout.strip() == managed.as_posix()
+
+
+def test_managed_reinstall_and_uninstall_refuse_extra_user_file(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    managed = repo / ".git" / hooks.MANAGED_DIRNAME
+    assert hooks.install_hooks(repo)[0]
+    before = {p.name: p.read_bytes() for p in managed.iterdir()}
+    assert hooks.install_hooks(repo)[0]
+    assert {p.name: p.read_bytes() for p in managed.iterdir()} == before
+    user_file = managed / "personal.txt"
+    user_file.write_bytes(b"synthetic user data")
+    assert not hooks.install_hooks(repo)[0]
+    assert not hooks.uninstall_hooks(repo)[0]
+    assert user_file.read_bytes() == b"synthetic user data"
+    assert {p.name: p.read_bytes() for p in managed.iterdir() if p != user_file} == before
+    assert _git(repo, "config", "--local", "--get", "core.hooksPath").stdout.strip() == managed.as_posix()
+    user_file.unlink()
+    assert hooks.uninstall_hooks(repo)[0]
+    assert not managed.exists()
+
+
+def test_managed_directory_symlink_refuses_before_writes(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    managed = repo / ".git" / hooks.MANAGED_DIRNAME
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    protected = custom / "pre-commit"
+    protected.write_bytes(b"synthetic linked user hook")
+    try:
+        managed.symlink_to(custom, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable on this runner")
+    assert not hooks.install_hooks(repo)[0]
+    assert not hooks.uninstall_hooks(repo)[0]
+    assert protected.read_bytes() == b"synthetic linked user hook"
+    assert not (custom / hooks.MARKER_FILE).exists()
+    assert _git(repo, "config", "--local", "--get", "core.hooksPath").returncode != 0
+
+
+def test_marked_directory_rejects_hardlinked_and_unrecognized_hook(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    assert hooks.install_hooks(repo)[0]
+    managed = repo / ".git" / hooks.MANAGED_DIRNAME
+    pre = managed / "pre-commit"
+    original = pre.read_bytes()
+    protected = tmp_path / "personal-hook"
+    protected.write_bytes(b"synthetic protected bytes")
+    pre.unlink()
+    try:
+        os.link(protected, pre)
+    except OSError:
+        pytest.skip("hardlinks unavailable on this runner")
+    assert not hooks.install_hooks(repo)[0]
+    assert not hooks.uninstall_hooks(repo)[0]
+    assert protected.read_bytes() == b"synthetic protected bytes"
+    pre.unlink()
+    pre.write_bytes(b"synthetic unrecognized hook")
+    assert not hooks.install_hooks(repo)[0]
+    assert not hooks.uninstall_hooks(repo)[0]
+    assert pre.read_bytes() == b"synthetic unrecognized hook"
+    assert _git(repo, "config", "--local", "--get", "core.hooksPath").stdout.strip() == managed.as_posix()
+    pre.write_bytes(original)
+    assert hooks.uninstall_hooks(repo)[0]
+
+
+def test_reparse_attribute_is_rejected_even_without_symlink():
+    class Reparse:
+        st_mode = stat.S_IFDIR
+        st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    assert hooks._linked(Reparse())
