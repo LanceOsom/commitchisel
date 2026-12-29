@@ -1,0 +1,1052 @@
+name: Release candidate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: commitchisel-release-candidate-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    # Native PR CI already runs independently; tag/manual builds require the matrix here.
+    if: ${{ github.event_name != 'pull_request' }}
+    uses: ./.github/workflows/commitchisel-ci.yml
+    permissions:
+      contents: read
+
+  candidate:
+    name: Build and verify release candidate
+    needs: verify
+    if: >-
+      ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.verify.result == 'skipped') ||
+      (github.event_name != 'pull_request' && needs.verify.result == 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # Build, verify, and upload dry-run/candidate artifacts only.
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      commit: ${{ steps.build.outputs.commit }}
+      label: ${{ steps.build.outputs.label }}
+      mode: ${{ steps.build.outputs.mode }}
+      dry_run: ${{ steps.build.outputs.dry_run }}
+      expected_tag: ${{ steps.build.outputs.expected_tag }}
+      wheel_name: ${{ steps.build.outputs.wheel_name }}
+      wheel_sha256: ${{ steps.build.outputs.wheel_sha256 }}
+      sdist_name: ${{ steps.build.outputs.sdist_name }}
+      sdist_sha256: ${{ steps.build.outputs.sdist_sha256 }}
+      sha256sums_sha256: ${{ steps.build.outputs.sha256sums_sha256 }}
+      dist_artifact_name: ${{ steps.build.outputs.dist_artifact_name }}
+      dist_artifact_id: ${{ steps.upload-dist.outputs.artifact-id }}
+      dist_artifact_digest: ${{ steps.upload-dist.outputs.artifact-digest }}
+      manifest_artifact_name: ${{ steps.build.outputs.manifest_artifact_name }}
+      manifest_artifact_id: ${{ steps.upload-manifest.outputs.artifact-id }}
+      manifest_artifact_digest: ${{ steps.upload-manifest.outputs.artifact-digest }}
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          token: ''
+      - name: Build and verify wheel, sdist, smoke-install, and SHA256SUMS
+        id: build
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python - <<'PY_BUILD'
+          import base64
+          import csv
+          import hashlib
+          import importlib.util
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+          SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+          VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[A-Za-z0-9.-]+)?$")
+          SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+          FORBIDDEN_SEGMENTS = frozenset({
+              ".git", "__pycache__", "dist", "build", ".venv", "venv",
+              ".pytest_cache", ".ruff_cache", ".mypy_cache",
+          })
+
+          def _safe_relpath(name: str) -> list[str]:
+              if not name or "\\" in name or name.startswith("/") or name.endswith("/"):
+                  raise ValueError(f"Unsafe archive member path: {name!r}")
+              parts = name.split("/")
+              if any(p in {"", ".", ".."} for p in parts):
+                  raise ValueError(f"Traversal or empty segment in archive path: {name!r}")
+              return parts
+
+          def _load_backend(repo_root: Path):
+              spec = importlib.util.spec_from_file_location(
+                  "_commitchisel_build_backend", repo_root / "_build_backend.py"
+              )
+              if spec is None or spec.loader is None:
+                  raise RuntimeError("Unable to load _build_backend.py")
+              module = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(module)
+              return module
+
+          def _expected_wheel_members(repo_root: Path, version: str, skip_dirs: frozenset[str]) -> set[str]:
+              dist_info = f"commitchisel-{version}.dist-info"
+              expected = {
+                  f"{dist_info}/METADATA",
+                  f"{dist_info}/WHEEL",
+                  f"{dist_info}/entry_points.txt",
+                  f"{dist_info}/licenses/LICENSE",
+                  f"{dist_info}/licenses/NOTICE",
+                  f"{dist_info}/RECORD",
+              }
+              pkg_dir = repo_root / "commitchisel"
+              for base, dirs, files in os.walk(pkg_dir):
+                  dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+                  for fname in sorted(files):
+                      if fname.endswith((".pyc", ".pyo")):
+                          continue
+                      expected.add((Path(base) / fname).relative_to(repo_root).as_posix())
+              return expected
+
+          def _expected_sdist_members(
+              repo_root: Path,
+              version: str,
+              root_files: tuple[str, ...],
+              dirs_to_pack: tuple[str, ...],
+              skip_dirs: frozenset[str],
+          ) -> set[str]:
+              stem = f"commitchisel-{version}"
+              expected = {f"{stem}/PKG-INFO"}
+              for fname in root_files:
+                  if (repo_root / fname).is_file():
+                      expected.add(f"{stem}/{fname}")
+              for folder in dirs_to_pack:
+                  start = repo_root / folder
+                  if not start.is_dir():
+                      continue
+                  for base, dirs, files in os.walk(start):
+                      dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+                      for fname in sorted(files):
+                          if fname.endswith((".pyc", ".pyo")):
+                              continue
+                          rel = (Path(base) / fname).relative_to(repo_root).as_posix()
+                          expected.add(f"{stem}/{rel}")
+              return expected
+
+          def verify_wheel_record(
+              wheel_path: Path, version: str, repo_root: Path, skip_dirs: frozenset[str]
+          ) -> None:
+              dist_info = f"commitchisel-{version}.dist-info"
+              record_path = f"{dist_info}/RECORD"
+              with zipfile.ZipFile(wheel_path, "r") as zf:
+                  raw_names = zf.namelist()
+                  if len(raw_names) != len(set(raw_names)):
+                      raise ValueError("Wheel contains duplicate archive entries")
+                  for name in raw_names:
+                      parts = _safe_relpath(name)
+                      if any(p in FORBIDDEN_SEGMENTS for p in parts) or name.endswith((".pyc", ".pyo")):
+                          raise ValueError(f"Forbidden entry in wheel: {name!r}")
+                  names = set(raw_names)
+                  expected = _expected_wheel_members(repo_root, version, skip_dirs)
+                  if names != expected:
+                      missing = sorted(expected - names)
+                      extra = sorted(names - expected)
+                      raise ValueError(f"Wheel membership mismatch: missing={missing} extra={extra}")
+                  meta = zf.read(f"{dist_info}/METADATA").decode("utf-8")
+                  for req in (
+                      "Name: commitchisel\n",
+                      f"Version: {version}\n",
+                      "License-Expression: Apache-2.0\n",
+                  ):
+                      if req not in meta:
+                          raise ValueError(f"Wheel METADATA missing {req.strip()!r}")
+                  for lic in ("LICENSE", "NOTICE"):
+                      if zf.read(f"{dist_info}/licenses/{lic}") != (repo_root / lic).read_bytes():
+                          raise ValueError(f"Wheel license mismatch for {lic}")
+                  record_text = zf.read(record_path).decode("utf-8")
+                  rows = list(csv.reader(record_text.splitlines()))
+                  seen: set[str] = set()
+                  for row in rows:
+                      if len(row) != 3:
+                          raise ValueError(f"Malformed wheel RECORD row: {row!r}")
+                      member, hash_spec, size_str = row
+                      if member in seen:
+                          raise ValueError(f"Duplicate wheel RECORD entry: {member!r}")
+                      seen.add(member)
+                      if member not in names:
+                          raise ValueError(f"Wheel RECORD references missing member: {member!r}")
+                      if member == record_path:
+                          if hash_spec != "" or size_str != "":
+                              raise ValueError("Wheel RECORD self-entry must have empty hash and size")
+                          continue
+                      if not hash_spec.startswith("sha256="):
+                          raise ValueError(f"Wheel RECORD entry missing sha256 digest: {member!r}")
+                      if not size_str.isdigit():
+                          raise ValueError(f"Wheel RECORD entry has invalid size: {member!r}")
+                      data = zf.read(member)
+                      if int(size_str) != len(data):
+                          raise ValueError(f"Wheel RECORD size mismatch for {member!r}")
+                      actual = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+                      if hash_spec[len("sha256="):] != actual:
+                          raise ValueError(f"Wheel RECORD digest mismatch for {member!r}")
+                  if seen != names:
+                      raise ValueError(f"Wheel RECORD coverage mismatch: unlisted={sorted(names - seen)}")
+
+          def verify_sdist_membership(
+              sdist_path: Path,
+              version: str,
+              repo_root: Path,
+              root_files: tuple[str, ...],
+              dirs_to_pack: tuple[str, ...],
+              skip_dirs: frozenset[str],
+          ) -> None:
+              stem = f"commitchisel-{version}"
+              required = {
+                  f"{stem}/PKG-INFO",
+                  f"{stem}/pyproject.toml",
+                  f"{stem}/_build_backend.py",
+                  f"{stem}/README.md",
+                  f"{stem}/LICENSE",
+                  f"{stem}/NOTICE",
+                  f"{stem}/commitchisel/__init__.py",
+                  f"{stem}/commitchisel/cli.py",
+                  f"{stem}/commitchisel/hooks.py",
+                  f"{stem}/commitchisel/receipt.py",
+                  f"{stem}/tests/test_hooks.py",
+                  f"{stem}/tests/test_packaging.py",
+              }
+              with tarfile.open(sdist_path, "r:gz") as tf:
+                  infos = tf.getmembers()
+                  names_list: list[str] = []
+                  for info in infos:
+                      if not info.isfile():
+                          raise ValueError(f"Non-regular file in sdist: {info.name!r}")
+                      parts = _safe_relpath(info.name)
+                      if parts[0] != stem:
+                          raise ValueError(f"sdist member outside {stem}/: {info.name!r}")
+                      if any(p in FORBIDDEN_SEGMENTS for p in parts[1:]) or info.name.endswith((".pyc", ".pyo")):
+                          raise ValueError(f"Forbidden entry in sdist: {info.name!r}")
+                      names_list.append(info.name)
+                  if len(names_list) != len(set(names_list)):
+                      raise ValueError("sdist contains duplicate archive entries")
+                  names = set(names_list)
+                  missing_req = sorted(required - names)
+                  if missing_req:
+                      raise ValueError(f"sdist missing required files: {missing_req}")
+                  expected = _expected_sdist_members(repo_root, version, root_files, dirs_to_pack, skip_dirs)
+                  if names != expected:
+                      missing = sorted(expected - names)
+                      extra = sorted(names - expected)
+                      raise ValueError(f"sdist membership mismatch: missing={missing} extra={extra}")
+                  pkg_info_fh = tf.extractfile(f"{stem}/PKG-INFO")
+                  if pkg_info_fh is None:
+                      raise ValueError("sdist missing PKG-INFO stream")
+                  pkg_info = pkg_info_fh.read().decode("utf-8")
+                  for req in ("Name: commitchisel\n", f"Version: {version}\n"):
+                      if req not in pkg_info:
+                          raise ValueError(f"sdist PKG-INFO missing {req.strip()!r}")
+                  for lic in ("LICENSE", "NOTICE"):
+                      fh = tf.extractfile(f"{stem}/{lic}")
+                      if fh is None or fh.read() != (repo_root / lic).read_bytes():
+                          raise ValueError(f"sdist license mismatch for {lic}")
+
+          def verify_smoke_install(wheel_path: Path, version: str, temp_root: Path) -> str:
+              venv_dir = temp_root / "smoke-venv"
+              if venv_dir.exists():
+                  shutil.rmtree(venv_dir)
+              subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+              bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+              exe = ".exe" if os.name == "nt" else ""
+              v_python = str(bin_dir / f"python{exe}")
+              v_cli = str(bin_dir / f"commitchisel{exe}")
+              v_receipt = str(bin_dir / f"commitchisel-receipt{exe}")
+              run_env = {**os.environ, "PYTHONUTF8": "1"}
+
+              subprocess.run(
+                  [v_python, "-m", "pip", "install", "--no-deps", "--no-index", str(wheel_path)],
+                  cwd=str(venv_dir),
+                  env=run_env,
+                  check=True,
+              )
+              ver_out = subprocess.run(
+                  [v_cli, "--version"],
+                  cwd=str(venv_dir),
+                  env=run_env,
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              expected_stdout = f"commitchisel {version}\n"
+              actual_stdout = ver_out.stdout.replace("\r\n", "\n")
+              if actual_stdout != expected_stdout or ver_out.stderr != "":
+                  raise ValueError(
+                      f"Exact version stdout mismatch: stdout={ver_out.stdout!r} stderr={ver_out.stderr!r} "
+                      f"(expected stdout={expected_stdout!r} and empty stderr)"
+                  )
+              mod_out = subprocess.run(
+                  [v_python, "-c", "import commitchisel; print(commitchisel.__version__)"],
+                  cwd=str(venv_dir),
+                  env=run_env,
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              if mod_out.stdout.replace("\r\n", "\n") != f"{version}\n" or mod_out.stderr != "":
+                  raise ValueError(f"Installed module __version__ mismatch: {mod_out.stdout!r}")
+              receipt_out = subprocess.run(
+                  [v_receipt, "--help"],
+                  cwd=str(venv_dir),
+                  env=run_env,
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              if "usage:" not in receipt_out.stdout.lower():
+                  raise ValueError("commitchisel-receipt --help produced unexpected output")
+              return actual_stdout.strip()
+
+          def verify_sha256sums(
+              dist_dir: Path, sums_path: Path, expected_names: tuple[str, ...]
+          ) -> dict[str, tuple[str, int]]:
+              if sums_path.is_symlink() or not sums_path.is_file():
+                  raise ValueError("SHA256SUMS.txt is missing or not a regular file")
+              raw = sums_path.read_bytes().decode("utf-8")
+              if not raw.endswith("\n") or "\r" in raw:
+                  raise ValueError("SHA256SUMS.txt must use LF line endings and trailing newline")
+              lines = raw.splitlines()
+              parsed: dict[str, tuple[str, int]] = {}
+              for line in lines:
+                  if "  " not in line:
+                      raise ValueError(f"Malformed SHA256SUMS line: {line!r}")
+                  digest, fname = line.split("  ", 1)
+                  if not SHA256_RE.fullmatch(digest) or not SAFE_NAME_RE.fullmatch(fname):
+                      raise ValueError(f"Invalid digest or filename in SHA256SUMS: {line!r}")
+                  if fname in parsed:
+                      raise ValueError(f"Duplicate entry in SHA256SUMS: {fname!r}")
+                  target = dist_dir / fname
+                  if target.is_symlink() or not target.is_file():
+                      raise ValueError(f"SHA256SUMS target missing or not a regular file: {fname!r}")
+                  data = target.read_bytes()
+                  actual = hashlib.sha256(data).hexdigest()
+                  if actual != digest:
+                      raise ValueError(f"SHA256 mismatch for {fname}: {actual} != {digest}")
+                  parsed[fname] = (digest, len(data))
+              if set(parsed) != set(expected_names):
+                  raise ValueError(
+                      f"SHA256SUMS entries {sorted(parsed)} != expected {sorted(expected_names)}"
+                  )
+              return parsed
+
+          def write_and_verify_sha256sums(
+              dist_dir: Path, expected_names: tuple[str, ...]
+          ) -> tuple[Path, dict[str, tuple[str, int]], str]:
+              entries = sorted(dist_dir.iterdir(), key=lambda p: p.name)
+              if any(p.is_symlink() or not p.is_file() for p in entries):
+                  raise ValueError("dist/ contains non-regular or symlinked entries")
+              if [p.name for p in entries] != sorted(expected_names):
+                  raise ValueError(
+                      f"dist/ contents {[p.name for p in entries]} != expected {sorted(expected_names)}"
+                  )
+              lines = [
+                  f"{hashlib.sha256((dist_dir / name).read_bytes()).hexdigest()}  {name}"
+                  for name in sorted(expected_names)
+              ]
+              sums_path = dist_dir / "SHA256SUMS.txt"
+              sums_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+              sums_path.write_bytes(sums_bytes)
+              verified = verify_sha256sums(dist_dir, sums_path, expected_names)
+              sums_sha256 = hashlib.sha256(sums_bytes).hexdigest()
+              return sums_path, verified, sums_sha256
+
+          def run_candidate_build(
+              env: dict[str, str], repo_root: Path, temp_root: Path
+          ) -> dict[str, object]:
+              event_name = env.get("EVENT_NAME", "")
+              ref = env.get("REF", "")
+              ref_name = env.get("REF_NAME", "")
+              ref_type = env.get("REF_TYPE", "")
+              head_sha = env.get("HEAD_SHA", "")
+              if event_name not in {"pull_request", "workflow_dispatch", "push"}:
+                  raise ValueError(f"Unsupported event_name: {event_name!r}")
+              if ref_type not in {"branch", "tag"}:
+                  raise ValueError(f"Unsupported ref_type: {ref_type!r}")
+              if not SHA_RE.fullmatch(head_sha):
+                  raise ValueError(f"Invalid HEAD_SHA: {head_sha!r}")
+              if (repo_root / ".git").exists():
+                  git_head = subprocess.run(
+                      ["git", "rev-parse", "HEAD"],
+                      cwd=str(repo_root),
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  ).stdout.strip()
+                  if git_head != head_sha:
+                      raise ValueError(f"Checked-out HEAD {git_head} != HEAD_SHA {head_sha}")
+
+              data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+              project = data["project"]
+              if project.get("name") != "commitchisel":
+                  raise ValueError(f"Unexpected package name: {project.get('name')!r}")
+              version = project["version"]
+              if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+                  raise ValueError(f"Invalid project version: {version!r}")
+              expected_tag = f"v{version}"
+
+              if event_name == "push" or ref_type == "tag":
+                  if event_name != "push" or ref_type != "tag":
+                      raise ValueError("Tag builds require push tag event")
+                  if ref_name != expected_tag or ref != f"refs/tags/{expected_tag}":
+                      raise ValueError(
+                          f"Tag mismatch: ref={ref!r} ref_name={ref_name!r} != {expected_tag!r}"
+                      )
+                  mode = "tag"
+                  dry_run = False
+                  label = re.sub(r"[^A-Za-z0-9._-]", "_", ref_name)
+              elif event_name == "pull_request":
+                  mode = "pull_request"
+                  dry_run = True
+                  pr_num = env.get("PR_NUMBER", "").strip()
+                  label = f"pr-{pr_num}-{head_sha[:10]}" if pr_num.isdigit() else f"pr-{head_sha[:10]}"
+              else:
+                  mode = "workflow_dispatch"
+                  dry_run = True
+                  label = f"manual-{head_sha[:10]}"
+
+              backend = _load_backend(repo_root)
+              dist_dir = repo_root / "dist"
+              if dist_dir.exists():
+                  shutil.rmtree(dist_dir)
+              dist_dir.mkdir()
+
+              whl_name = backend.build_wheel(str(dist_dir))
+              sdist_name = backend.build_sdist(str(dist_dir))
+              expected_whl = f"commitchisel-{version}-py3-none-any.whl"
+              expected_sdist = f"commitchisel-{version}.tar.gz"
+              if whl_name != expected_whl or sdist_name != expected_sdist:
+                  raise ValueError(f"Unexpected artifact names: {whl_name!r}, {sdist_name!r}")
+
+              verify_wheel_record(dist_dir / whl_name, version, repo_root, backend._SKIP_DIRS)
+              verify_sdist_membership(
+                  dist_dir / sdist_name,
+                  version,
+                  repo_root,
+                  backend._SDIST_ROOT_FILES,
+                  backend._SDIST_DIRS,
+                  backend._SKIP_DIRS,
+              )
+              version_stdout = verify_smoke_install(dist_dir / whl_name, version, temp_root)
+              sums_path, verified, sums_sha256 = write_and_verify_sha256sums(
+                  dist_dir, (whl_name, sdist_name)
+              )
+              sums_size = sums_path.stat().st_size
+
+              files = [
+                  {"name": "SHA256SUMS.txt", "sha256": sums_sha256, "size": sums_size},
+                  {"name": whl_name, "sha256": verified[whl_name][0], "size": verified[whl_name][1]},
+                  {"name": sdist_name, "sha256": verified[sdist_name][0], "size": verified[sdist_name][1]},
+              ]
+              files.sort(key=lambda item: item["name"])
+
+              dist_artifact_name = f"commitchisel-release-candidate-{label}"
+              manifest_artifact_name = f"commitchisel-release-candidate-manifest-{label}"
+              build_meta = {
+                  "mode": mode,
+                  "dry_run": dry_run,
+                  "publication": False,
+                  "tag_created": False,
+                  "repository": env.get("REPOSITORY", ""),
+                  "repository_id": int(env["REPOSITORY_ID"]) if env.get("REPOSITORY_ID", "").isdigit() else 0,
+                  "run_id": int(env["RUN_ID"]) if env.get("RUN_ID", "").isdigit() else 0,
+                  "run_attempt": int(env["RUN_ATTEMPT"]) if env.get("RUN_ATTEMPT", "").isdigit() else 0,
+                  "event_name": event_name,
+                  "ref": ref,
+                  "ref_type": ref_type,
+                  "ref_name": ref_name,
+                  "commit": head_sha,
+                  "version": version,
+                  "expected_tag": expected_tag,
+                  "label": label,
+                  "dist_artifact_name": dist_artifact_name,
+                  "manifest_artifact_name": manifest_artifact_name,
+                  "wheel_name": whl_name,
+                  "wheel_sha256": verified[whl_name][0],
+                  "sdist_name": sdist_name,
+                  "sdist_sha256": verified[sdist_name][0],
+                  "sha256sums_sha256": sums_sha256,
+                  "files": files,
+                  "version_stdout": version_stdout,
+              }
+              (temp_root / "candidate-build.json").write_text(
+                  json.dumps(build_meta, indent=2, sort_keys=True) + "\n",
+                  encoding="utf-8",
+                  newline="\n",
+              )
+              return build_meta
+
+          if __name__ == "__main__":
+              repo_root = Path.cwd().resolve()
+              temp_root = Path(os.environ["RUNNER_TEMP"]).resolve()
+              meta = run_candidate_build(dict(os.environ), repo_root, temp_root)
+              print(f"Verified candidate {meta['version']} ({meta['mode']}, dry_run={meta['dry_run']})")
+              print(f"Exact CLI stdout: {meta['version_stdout']}")
+              print((repo_root / "dist" / "SHA256SUMS.txt").read_text(encoding="utf-8"), end="")
+              gh_output = os.environ.get("GITHUB_OUTPUT")
+              if gh_output:
+                  output_keys = (
+                      "version", "commit", "label", "mode", "expected_tag",
+                      "wheel_name", "wheel_sha256", "sdist_name", "sdist_sha256",
+                      "sha256sums_sha256", "dist_artifact_name", "manifest_artifact_name",
+                  )
+                  with open(gh_output, "a", encoding="utf-8", newline="\n") as fh:
+                      for key in output_keys:
+                          fh.write(f"{key}={meta[key]}\n")
+                      fh.write(f"dry_run={'true' if meta['dry_run'] else 'false'}\n")
+          PY_BUILD
+      - name: Upload release candidate distribution artifact
+        id: upload-dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.build.outputs.dist_artifact_name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Write bounded release candidate manifest
+        id: manifest
+        env:
+          DIST_ARTIFACT_ID: ${{ steps.upload-dist.outputs.artifact-id }}
+          DIST_ARTIFACT_DIGEST: ${{ steps.upload-dist.outputs.artifact-digest }}
+        run: |
+          python - <<'PY_MANIFEST'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          MAX_MANIFEST_BYTES = 4096
+          SCHEMA = "commitchisel-release-candidate-manifest/v1"
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+          SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+          POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+
+          def normalize_artifact_digest(raw: str) -> str:
+              if not isinstance(raw, str):
+                  raise ValueError("Artifact digest must be a string")
+              val = raw[len("sha256:"):] if raw.startswith("sha256:") else raw
+              if not SHA256_RE.fullmatch(val):
+                  raise ValueError(f"Invalid artifact digest: {raw!r}")
+              return f"sha256:{val}"
+
+          def write_bounded_manifest(
+              env: dict[str, str], build_meta_path: Path, out_dir: Path
+          ) -> tuple[Path, dict[str, object], str]:
+              meta = json.loads(build_meta_path.read_text(encoding="utf-8"))
+              raw_id = env.get("DIST_ARTIFACT_ID", "")
+              if not POS_INT_RE.fullmatch(raw_id):
+                  raise ValueError(f"Invalid DIST_ARTIFACT_ID: {raw_id!r}")
+              if not SHA_RE.fullmatch(str(meta.get("commit", ""))):
+                  raise ValueError("Invalid commit in candidate build metadata")
+              dist_digest = normalize_artifact_digest(env.get("DIST_ARTIFACT_DIGEST", ""))
+
+              manifest = {
+                  "schema": SCHEMA,
+                  "mode": meta["mode"],
+                  "dry_run": bool(meta["dry_run"]),
+                  "publication": False,
+                  "tag_created": False,
+                  "repository": meta["repository"],
+                  "repository_id": int(meta["repository_id"]),
+                  "run_id": int(meta["run_id"]),
+                  "run_attempt": int(meta["run_attempt"]),
+                  "event_name": meta["event_name"],
+                  "ref": meta["ref"],
+                  "ref_type": meta["ref_type"],
+                  "ref_name": meta["ref_name"],
+                  "commit": meta["commit"],
+                  "version": meta["version"],
+                  "expected_tag": meta["expected_tag"],
+                  "dist_artifact": {
+                      "id": int(raw_id),
+                      "name": meta["dist_artifact_name"],
+                      "digest": dist_digest,
+                  },
+                  "files": meta["files"],
+              }
+              encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+              if len(encoded) > MAX_MANIFEST_BYTES:
+                  raise ValueError(f"Manifest exceeds bound: {len(encoded)} > {MAX_MANIFEST_BYTES}")
+              out_dir.mkdir(parents=True, exist_ok=True)
+              manifest_path = out_dir / "candidate-manifest.json"
+              manifest_path.write_bytes(encoded)
+              manifest_sha256 = hashlib.sha256(encoded).hexdigest()
+              return manifest_path, manifest, manifest_sha256
+
+          if __name__ == "__main__":
+              temp_root = Path(os.environ["RUNNER_TEMP"]).resolve()
+              manifest_path, manifest, manifest_sha256 = write_bounded_manifest(
+                  dict(os.environ),
+                  temp_root / "candidate-build.json",
+                  temp_root / "candidate-manifest",
+              )
+              gh_output = os.environ.get("GITHUB_OUTPUT")
+              if gh_output:
+                  with open(gh_output, "a", encoding="utf-8", newline="\n") as fh:
+                      fh.write(f"manifest_sha256={manifest_sha256}\n")
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  lines = [
+                      "### CommitChisel release candidate proof",
+                      f"- Mode: `{manifest['mode']}` (dry_run=`{manifest['dry_run']}`, publication=`false`, tag_created=`false`)",
+                      f"- Commit: `{manifest['commit']}`",
+                      f"- Version: `{manifest['version']}` (expected tag `{manifest['expected_tag']}`)",
+                      f"- Dist artifact: `{manifest['dist_artifact']['name']}` (id=`{manifest['dist_artifact']['id']}`, digest=`{manifest['dist_artifact']['digest']}`)",
+                      f"- Manifest SHA-256: `{manifest_sha256}`",
+                  ]
+                  with open(summary, "a", encoding="utf-8", newline="\n") as fh:
+                      fh.write("\n".join(lines) + "\n")
+              print(f"Wrote bounded manifest ({manifest_path.stat().st_size} bytes): {manifest_sha256}")
+          PY_MANIFEST
+      - name: Upload bounded release candidate manifest
+        id: upload-manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.build.outputs.manifest_artifact_name }}
+          path: ${{ runner.temp }}/candidate-manifest/candidate-manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+  attest:
+    name: Attest approved tag release candidate (default-off)
+    needs: [verify, candidate]
+    if: >-
+      needs.verify.result == 'success' &&
+      needs.candidate.result == 'success' &&
+      vars.COMMITCHISEL_ENABLE_TAG_ATTESTATION == 'true' &&
+      github.event_name == 'push' &&
+      github.ref_type == 'tag' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      github.repository == 'LanceOsom/commitchisel' &&
+      github.repository_id == '1511121075' &&
+      github.event.repository.id == 1511121075 &&
+      github.event.repository.private == false &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      vars.COMMITCHISEL_APPROVED_RELEASE_TAG != '' &&
+      github.ref_name == vars.COMMITCHISEL_APPROVED_RELEASE_TAG &&
+      vars.COMMITCHISEL_APPROVED_RELEASE_SHA != '' &&
+      github.sha == vars.COMMITCHISEL_APPROVED_RELEASE_SHA &&
+      needs.candidate.outputs.mode == 'tag' &&
+      needs.candidate.outputs.dry_run == 'false' &&
+      needs.candidate.outputs.commit == github.sha &&
+      needs.candidate.outputs.expected_tag == github.ref_name
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # Verify exact same-run artifact records and digests.
+      contents: read # Verify canonical repo, tag target, and main ancestry via API (no checkout).
+      id-token: write # Mint OIDC token for Sigstore provenance signing.
+      attestations: write # Persist GitHub artifact attestation.
+    steps:
+      - name: Download exact same-run distribution artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.dist_artifact_id }}
+          path: ${{ runner.temp }}/attest-dist
+          digest-mismatch: error
+      - name: Download exact same-run manifest artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.manifest_artifact_id }}
+          path: ${{ runner.temp }}/attest-manifest
+          digest-mismatch: error
+      - name: Verify same-run artifacts, digests, canonical repo, pinned tag/head, and main ancestry
+        id: verify-attest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+          ENABLE_TAG_ATTESTATION: ${{ vars.COMMITCHISEL_ENABLE_TAG_ATTESTATION }}
+          APPROVED_TAG: ${{ vars.COMMITCHISEL_APPROVED_RELEASE_TAG }}
+          APPROVED_SHA: ${{ vars.COMMITCHISEL_APPROVED_RELEASE_SHA }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
+          CANDIDATE_COMMIT: ${{ needs.candidate.outputs.commit }}
+          CANDIDATE_EXPECTED_TAG: ${{ needs.candidate.outputs.expected_tag }}
+          WHEEL_NAME: ${{ needs.candidate.outputs.wheel_name }}
+          WHEEL_SHA256: ${{ needs.candidate.outputs.wheel_sha256 }}
+          SDIST_NAME: ${{ needs.candidate.outputs.sdist_name }}
+          SDIST_SHA256: ${{ needs.candidate.outputs.sdist_sha256 }}
+          SHA256SUMS_SHA256: ${{ needs.candidate.outputs.sha256sums_sha256 }}
+          DIST_ARTIFACT_NAME: ${{ needs.candidate.outputs.dist_artifact_name }}
+          DIST_ARTIFACT_ID: ${{ needs.candidate.outputs.dist_artifact_id }}
+          DIST_ARTIFACT_DIGEST: ${{ needs.candidate.outputs.dist_artifact_digest }}
+          MANIFEST_ARTIFACT_NAME: ${{ needs.candidate.outputs.manifest_artifact_name }}
+          MANIFEST_ARTIFACT_ID: ${{ needs.candidate.outputs.manifest_artifact_id }}
+          MANIFEST_ARTIFACT_DIGEST: ${{ needs.candidate.outputs.manifest_artifact_digest }}
+          MANIFEST_SHA256: ${{ needs.candidate.outputs.manifest_sha256 }}
+          ATTEST_DIST_DIR: ${{ runner.temp }}/attest-dist
+          ATTEST_MANIFEST_DIR: ${{ runner.temp }}/attest-manifest
+        run: |
+          python3 - <<'PY_ATTEST'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.parse
+          from pathlib import Path
+
+          REPO = "LanceOsom/commitchisel"
+          REPO_ID = 1511121075
+          OWNER = "LanceOsom"
+          SCHEMA = "commitchisel-release-candidate-manifest/v1"
+          MAX_MANIFEST_BYTES = 4096
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+          SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+          POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+          VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[A-Za-z0-9.-]+)?$")
+          SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+          def api_get(path: str):
+              res = subprocess.run(
+                  ["gh", "api", "--hostname", "github.com", "--method", "GET", path],
+                  text=True,
+                  capture_output=True,
+                  timeout=25,
+                  check=False,
+              )
+              if res.returncode != 0:
+                  raise RuntimeError(f"GitHub API request failed for {path}")
+              return json.loads(res.stdout)
+
+          def _pos_int(raw: str, label: str) -> int:
+              if not isinstance(raw, str) or not POS_INT_RE.fullmatch(raw):
+                  raise ValueError(f"Invalid positive integer for {label}: {raw!r}")
+              return int(raw)
+
+          def _norm_digest(raw: str, label: str) -> str:
+              if not isinstance(raw, str):
+                  raise ValueError(f"Invalid digest for {label}")
+              val = raw[len("sha256:"):] if raw.startswith("sha256:") else raw
+              if not SHA256_RE.fullmatch(val):
+                  raise ValueError(f"Invalid SHA-256 digest for {label}: {raw!r}")
+              return f"sha256:{val}"
+
+          def _peel_tag_commit(api, tag: str) -> str:
+              quoted = urllib.parse.quote(tag, safe="")
+              ref_obj = api(f"repos/{REPO}/git/ref/tags/{quoted}")
+              if ref_obj.get("ref") != f"refs/tags/{tag}":
+                  raise ValueError("Tag ref name mismatch")
+              obj = ref_obj.get("object") or {}
+              for _ in range(4):
+                  obj_type = obj.get("type")
+                  obj_sha = obj.get("sha")
+                  if not isinstance(obj_sha, str) or not SHA_RE.fullmatch(obj_sha):
+                      raise ValueError("Invalid tag target SHA")
+                  if obj_type == "commit":
+                      return obj_sha
+                  if obj_type == "tag":
+                      tag_obj = api(f"repos/{REPO}/git/tags/{obj_sha}")
+                      obj = tag_obj.get("object") or {}
+                      continue
+                  raise ValueError(f"Unsupported tag object type: {obj_type!r}")
+              raise ValueError("Tag dereference depth exceeded")
+
+          def _verify_regular_files(directory: Path, expected_names: set[str]) -> dict[str, Path]:
+              if directory.is_symlink() or not directory.is_dir():
+                  raise ValueError(f"Expected directory: {directory}")
+              found: dict[str, Path] = {}
+              for entry in directory.iterdir():
+                  if entry.is_symlink() or not entry.is_file():
+                      raise ValueError(f"Non-regular or symlinked entry: {entry.name!r}")
+                  found[entry.name] = entry
+              if set(found) != expected_names:
+                  raise ValueError(f"Directory contents {sorted(found)} != expected {sorted(expected_names)}")
+              return found
+
+          def verify_attestation(
+              env: dict[str, str], api, dist_dir: Path, manifest_dir: Path
+          ) -> dict[str, str]:
+              if env.get("ENABLE_TAG_ATTESTATION") != "true":
+                  raise ValueError("Tag attestation is disabled by default")
+              if env.get("EVENT_NAME") != "push" or env.get("REF_TYPE") != "tag":
+                  raise ValueError("Attestation requires push tag event")
+              if env.get("REPOSITORY") != REPO or env.get("REPOSITORY_ID") != str(REPO_ID):
+                  raise ValueError("Canonical repository ID mismatch")
+              if env.get("ACTOR") != OWNER or env.get("TRIGGERING_ACTOR") != OWNER:
+                  raise ValueError("Attestation requires owner actor")
+
+              version = env.get("CANDIDATE_VERSION", "")
+              if not VERSION_RE.fullmatch(version):
+                  raise ValueError(f"Invalid version: {version!r}")
+              expected_tag = f"v{version}"
+              approved_tag = env.get("APPROVED_TAG", "")
+              approved_sha = env.get("APPROVED_SHA", "")
+              if (
+                  approved_tag != expected_tag
+                  or env.get("REF_NAME") != approved_tag
+                  or env.get("CANDIDATE_EXPECTED_TAG") != approved_tag
+                  or env.get("REF") != f"refs/tags/{approved_tag}"
+              ):
+                  raise ValueError("Pinned approved tag mismatch")
+              if (
+                  not SHA_RE.fullmatch(approved_sha)
+                  or env.get("HEAD_SHA") != approved_sha
+                  or env.get("CANDIDATE_COMMIT") != approved_sha
+              ):
+                  raise ValueError("Pinned approved head SHA mismatch")
+
+              run_id = _pos_int(env.get("RUN_ID", ""), "RUN_ID")
+              run_attempt = _pos_int(env.get("RUN_ATTEMPT", ""), "RUN_ATTEMPT")
+              dist_art_id = _pos_int(env.get("DIST_ARTIFACT_ID", ""), "DIST_ARTIFACT_ID")
+              manifest_art_id = _pos_int(env.get("MANIFEST_ARTIFACT_ID", ""), "MANIFEST_ARTIFACT_ID")
+              if dist_art_id == manifest_art_id:
+                  raise ValueError("Dist and manifest artifact IDs must be distinct")
+
+              wheel_name = f"commitchisel-{version}-py3-none-any.whl"
+              sdist_name = f"commitchisel-{version}.tar.gz"
+              if env.get("WHEEL_NAME") != wheel_name or env.get("SDIST_NAME") != sdist_name:
+                  raise ValueError("Unexpected wheel or sdist name")
+              wheel_sha = env.get("WHEEL_SHA256", "")
+              sdist_sha = env.get("SDIST_SHA256", "")
+              sums_sha = env.get("SHA256SUMS_SHA256", "")
+              manifest_sha = env.get("MANIFEST_SHA256", "")
+              for label, val in (
+                  ("WHEEL_SHA256", wheel_sha),
+                  ("SDIST_SHA256", sdist_sha),
+                  ("SHA256SUMS_SHA256", sums_sha),
+                  ("MANIFEST_SHA256", manifest_sha),
+              ):
+                  if not SHA256_RE.fullmatch(val):
+                      raise ValueError(f"Invalid SHA-256 for {label}")
+              dist_art_name = env.get("DIST_ARTIFACT_NAME", "")
+              manifest_art_name = env.get("MANIFEST_ARTIFACT_NAME", "")
+              if not SAFE_NAME_RE.fullmatch(dist_art_name) or not SAFE_NAME_RE.fullmatch(manifest_art_name):
+                  raise ValueError("Invalid artifact name")
+              dist_art_digest = _norm_digest(env.get("DIST_ARTIFACT_DIGEST", ""), "DIST_ARTIFACT_DIGEST")
+              manifest_art_digest = _norm_digest(
+                  env.get("MANIFEST_ARTIFACT_DIGEST", ""), "MANIFEST_ARTIFACT_DIGEST"
+              )
+
+              # 1. Verify canonical public repo ID via GitHub API.
+              repo_obj = api(f"repos/{REPO}")
+              if (
+                  repo_obj.get("id") != REPO_ID
+                  or repo_obj.get("full_name") != REPO
+                  or repo_obj.get("private") is not False
+                  or repo_obj.get("default_branch") != "main"
+              ):
+                  raise ValueError("Canonical repository metadata verification failed")
+
+              # 2. Verify pinned approved tag dereferences to exact approved commit.
+              tag_commit = _peel_tag_commit(api, approved_tag)
+              if tag_commit != approved_sha:
+                  raise ValueError(f"Tag {approved_tag} points to {tag_commit}, expected {approved_sha}")
+
+              # 3. Verify approved commit is an ancestor of main.
+              cmp_obj = api(f"repos/{REPO}/compare/{approved_sha}...main")
+              merge_base = (cmp_obj.get("merge_base_commit") or {}).get("sha")
+              if (
+                  cmp_obj.get("status") not in {"identical", "ahead"}
+                  or cmp_obj.get("behind_by") != 0
+                  or merge_base != approved_sha
+              ):
+                  raise ValueError("Approved commit is not an ancestor of main")
+
+              # 4. Verify both artifacts belong to this exact run and match digests.
+              arts_resp = api(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100")
+              total = arts_resp.get("total_count")
+              arts = arts_resp.get("artifacts")
+              if (
+                  type(total) is not int
+                  or total <= 0
+                  or total > 100
+                  or not isinstance(arts, list)
+                  or len(arts) != total
+              ):
+                  raise ValueError("Run artifact listing invalid or truncated")
+              by_id: dict[int, dict] = {}
+              for art in arts:
+                  art_id = art.get("id")
+                  if type(art_id) is not int or art_id <= 0 or art_id in by_id:
+                      raise ValueError("Malformed or duplicate artifact record")
+                  by_id[art_id] = art
+              for expected_id, expected_name, expected_digest in (
+                  (dist_art_id, dist_art_name, dist_art_digest),
+                  (manifest_art_id, manifest_art_name, manifest_art_digest),
+              ):
+                  rec = by_id.get(expected_id)
+                  if not rec:
+                      raise ValueError(f"Artifact ID {expected_id} not found in run {run_id}")
+                  wf = rec.get("workflow_run") or {}
+                  if (
+                      rec.get("expired") is not False
+                      or rec.get("name") != expected_name
+                      or _norm_digest(rec.get("digest", ""), f"api_artifact_{expected_id}") != expected_digest
+                      or wf.get("id") != run_id
+                      or wf.get("repository_id") != REPO_ID
+                      or wf.get("head_repository_id") != REPO_ID
+                      or wf.get("head_sha") != approved_sha
+                  ):
+                      raise ValueError(f"Same-run artifact verification failed for ID {expected_id}")
+
+              # 5. Verify downloaded bounded manifest matches exact digest and metadata.
+              m_files = _verify_regular_files(manifest_dir, {"candidate-manifest.json"})
+              m_bytes = m_files["candidate-manifest.json"].read_bytes()
+              if len(m_bytes) > MAX_MANIFEST_BYTES:
+                  raise ValueError("Downloaded manifest exceeds size bound")
+              if hashlib.sha256(m_bytes).hexdigest() != manifest_sha:
+                  raise ValueError("Downloaded manifest SHA-256 mismatch")
+              manifest = json.loads(m_bytes.decode("utf-8"))
+              expected_manifest_fields = {
+                  "schema": SCHEMA,
+                  "mode": "tag",
+                  "dry_run": False,
+                  "publication": False,
+                  "tag_created": False,
+                  "repository": REPO,
+                  "repository_id": REPO_ID,
+                  "run_id": run_id,
+                  "run_attempt": run_attempt,
+                  "event_name": "push",
+                  "ref": f"refs/tags/{approved_tag}",
+                  "ref_type": "tag",
+                  "ref_name": approved_tag,
+                  "commit": approved_sha,
+                  "version": version,
+                  "expected_tag": approved_tag,
+              }
+              for k, v in expected_manifest_fields.items():
+                  if manifest.get(k) != v:
+                      raise ValueError(f"Manifest field mismatch for {k}")
+              m_dist_art = manifest.get("dist_artifact") or {}
+              if (
+                  m_dist_art.get("id") != dist_art_id
+                  or m_dist_art.get("name") != dist_art_name
+                  or _norm_digest(m_dist_art.get("digest", ""), "manifest_dist_digest") != dist_art_digest
+              ):
+                  raise ValueError("Manifest dist_artifact mismatch")
+              m_file_list = manifest.get("files")
+              if not isinstance(m_file_list, list) or len(m_file_list) != 3:
+                  raise ValueError("Manifest files list invalid")
+              manifest_files: dict[str, tuple[str, int]] = {}
+              for item in m_file_list:
+                  if not isinstance(item, dict):
+                      raise ValueError("Malformed manifest file item")
+                  fname = item.get("name")
+                  fsha = item.get("sha256")
+                  fsize = item.get("size")
+                  if (
+                      not isinstance(fname, str)
+                      or not isinstance(fsha, str)
+                      or type(fsize) is not int
+                      or fsize <= 0
+                  ):
+                      raise ValueError("Invalid manifest file entry")
+                  manifest_files[fname] = (fsha, fsize)
+              expected_file_digests = {
+                  "SHA256SUMS.txt": sums_sha,
+                  wheel_name: wheel_sha,
+                  sdist_name: sdist_sha,
+              }
+              if set(manifest_files) != set(expected_file_digests):
+                  raise ValueError("Manifest files set mismatch")
+              for fname, exp_sha in expected_file_digests.items():
+                  if manifest_files[fname][0] != exp_sha:
+                      raise ValueError(f"Manifest digest mismatch for {fname}")
+
+              # 6. Verify downloaded dist files, SHA256SUMS, sizes, and exact digests.
+              d_files = _verify_regular_files(dist_dir, set(expected_file_digests))
+              sums_bytes = d_files["SHA256SUMS.txt"].read_bytes()
+              if hashlib.sha256(sums_bytes).hexdigest() != sums_sha or len(sums_bytes) != manifest_files["SHA256SUMS.txt"][1]:
+                  raise ValueError("Downloaded SHA256SUMS.txt digest or size mismatch")
+              sums_text = sums_bytes.decode("utf-8")
+              if not sums_text.endswith("\n") or "\r" in sums_text:
+                  raise ValueError("Downloaded SHA256SUMS.txt line-ending format invalid")
+              parsed_sums: dict[str, str] = {}
+              for line in sums_text.splitlines():
+                  if "  " not in line:
+                      raise ValueError("Malformed line in downloaded SHA256SUMS.txt")
+                  digest, fname = line.split("  ", 1)
+                  if not SHA256_RE.fullmatch(digest) or fname in parsed_sums:
+                      raise ValueError("Invalid or duplicate entry in downloaded SHA256SUMS.txt")
+                  parsed_sums[fname] = digest
+              if parsed_sums != {wheel_name: wheel_sha, sdist_name: sdist_sha}:
+                  raise ValueError("Downloaded SHA256SUMS.txt entries do not match candidate outputs")
+
+              for fname in (wheel_name, sdist_name):
+                  data = d_files[fname].read_bytes()
+                  exp_sha, exp_size = manifest_files[fname]
+                  if len(data) != exp_size or hashlib.sha256(data).hexdigest() != exp_sha:
+                      raise ValueError(f"Downloaded file verification failed for {fname}")
+
+              return {
+                  "wheel_path": str(d_files[wheel_name].resolve()),
+                  "sdist_path": str(d_files[sdist_name].resolve()),
+                  "sha256sums_path": str(d_files["SHA256SUMS.txt"].resolve()),
+              }
+
+          if __name__ == "__main__":
+              try:
+                  paths = verify_attestation(
+                      dict(os.environ),
+                      api_get,
+                      Path(os.environ["ATTEST_DIST_DIR"]).resolve(),
+                      Path(os.environ["ATTEST_MANIFEST_DIR"]).resolve(),
+                  )
+              except Exception:
+                  raise SystemExit("Attestation verification failed closed") from None
+              gh_output = os.environ.get("GITHUB_OUTPUT")
+              if gh_output:
+                  with open(gh_output, "a", encoding="utf-8", newline="\n") as fh:
+                      for key, val in paths.items():
+                          fh.write(f"{key}={val}\n")
+              print("Verified attestation subjects:", sorted(paths))
+          PY_ATTEST
+      - name: Attest verified release candidate subjects
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ steps.verify-attest.outputs.wheel_path }}
+            ${{ steps.verify-attest.outputs.sdist_path }}
+            ${{ steps.verify-attest.outputs.sha256sums_path }}
+          push-to-registry: false
+          create-storage-record: false
