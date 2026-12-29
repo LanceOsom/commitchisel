@@ -32,8 +32,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install -g --no-audit --no-fund @github/copilot@1.0.129
-          copilot --version | grep -E '(^|[^0-9.])1\.0\.129([^0-9.]|$)'
+          prefix="$RUNNER_TEMP/copilot-pilot-cli"
+          mkdir -p "$prefix/home" "$prefix/cache" "$prefix/config"
+          npm install --prefix "$prefix" --ignore-scripts --no-save --package-lock=false \
+            --no-audit --no-fund @github/copilot@1.0.129 detect-libc@2.1.2
+          node -e 'const p = require(process.argv[1]); if (p.name !== "@github/copilot" || p.version !== "1.0.129") process.exit(1);' \
+            "$prefix/node_modules/@github/copilot/package.json"
+          export HOME="$prefix/home" XDG_CACHE_HOME="$prefix/cache" XDG_CONFIG_HOME="$prefix/config"
+          export COPILOT_HOME="$prefix/home" COPILOT_AUTO_UPDATE=false
+          version="$("$prefix/node_modules/.bin/copilot" --version)"
+          printf '%s\n' "$version"
+          grep -E '^GitHub Copilot CLI 1\.0\.129\.?$' <<< "$version"
       - name: Run one synthetic read-only prompt
         shell: bash
         env:
@@ -43,11 +52,15 @@ jobs:
           set -euo pipefail
           scratch="$(mktemp -d "$RUNNER_TEMP/copilot-pilot.XXXXXX")"
           mkdir "$scratch/config" "$scratch/work"
-          export COPILOT_HOME="$scratch/config"
+          prefix="$RUNNER_TEMP/copilot-pilot-cli"
+          copilot_bin="$prefix/node_modules/.bin/copilot"
+          test -x "$copilot_bin"
+          export HOME="$scratch/config" XDG_CONFIG_HOME="$scratch/config"
+          export XDG_CACHE_HOME="$prefix/cache" COPILOT_HOME="$scratch/config"
           cd "$scratch/work"
           # Fixed public fixture only. No repository checkout, custom instructions,
           # external tools, remote writes, raw response logging, or retries.
-          if ! answer="$(timeout --kill-after=10s 60s copilot \
+          if ! answer="$(timeout --kill-after=10s 60s "$copilot_bin" \
             --no-auto-update --no-custom-instructions --no-ask-user \
             --disable-builtin-mcps --disable-mcp-server computer-use \
             --available-tools=view --deny-tool=view --silent \
