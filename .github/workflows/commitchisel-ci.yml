@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: commitchisel-ci-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  group: commitchisel-ci-${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

@@ -1,0 +1,143 @@
+name: CommitChisel CI sticky status
+on:
+  workflow_dispatch:
+    inputs:
+      run_id: {description: "Exact completed CI run ID", required: true, type: string}
+      attempt: {description: "Exact CI run attempt", required: true, type: string}
+      pr_number: {description: "Exact open PR number", required: true, type: string}
+      head_sha: {description: "Exact checked 40-character head SHA", required: true, type: string}
+permissions: {}
+jobs:
+  status:
+    name: Update verified CI comment
+    if: >-
+      github.repository == 'LanceOsom/commitchisel' && github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    concurrency:
+      group: commitchisel-ci-sticky-status-${{ inputs.pr_number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read # Verify completed CI receipts.
+      pull-requests: write # Upsert this repository-owned status comment only.
+    steps:
+      - name: Upsert one actionable CI status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+          CI_RUN_ID: ${{ inputs.run_id }}
+          CI_ATTEMPT: ${{ inputs.attempt }}
+          CI_PR: ${{ inputs.pr_number }}
+          CI_HEAD: ${{ inputs.head_sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          REPO = "LanceOsom/commitchisel"
+          REPO_ID = 1511121075
+          OWNER = "LanceOsom"
+          WORKFLOW = 467803309
+          PATH = ".github/workflows/commitchisel-ci.yml"
+          MARKER = "<!-- mara:commitchisel-ci-status:v1 -->"
+          BOT = "github-actions[bot]"
+          BOT_ID = 41898282
+          PREFIX = f"repos/{REPO}"
+          def positive(value):
+              return type(value) is int and value > 0
+          def api(method, path, payload=None):
+              args = ["gh", "api", "--hostname", "github.com", "--method", method, path]
+              if payload is not None:
+                  args += ["--input", "-"]
+              result = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
+                                      text=True, capture_output=True, timeout=25, check=False)
+              if result.returncode:
+                  raise RuntimeError("GitHub API request failed")
+              return json.loads(result.stdout)
+          def expected_run(run, run_id, attempt, sha, run_number):
+              return (
+                  all(type(run[k]) is int for k in ("id", "run_attempt", "run_number"))
+                  and run["id"] == run_id and run["run_attempt"] == attempt and run["run_number"] == run_number
+                  and run["workflow_id"] == WORKFLOW and run["path"] == PATH
+                  and run["name"] == "CommitChisel CI"
+                  and run["event"] == "pull_request" and run["status"] == "completed"
+                  and run["conclusion"] in {"success", "failure"}
+                  and run["head_sha"] == sha
+                  and (run.get("head_repository") or {}).get("full_name") == REPO
+                  and run["actor"]["login"] == OWNER and run["triggering_actor"]["login"] == OWNER
+              )
+          def current_pr(pr, number, sha):
+              return (
+                  pr["number"] == number and pr["state"] == "open"
+                  and pr["user"]["login"] == OWNER
+                  and (pr["head"].get("repo") or {}).get("full_name") == REPO and pr["head"]["sha"] == sha
+                  and (pr["base"].get("repo") or {}).get("full_name") == REPO and pr["base"]["ref"] == "main"
+              )
+          def upsert(request, call):
+              ids = [request.get(key, "") for key in ("CI_RUN_ID", "CI_ATTEMPT", "CI_PR")]
+              sha = request.get("CI_HEAD", "")
+              if (not all(isinstance(i, str) and re.fullmatch(r"[1-9][0-9]{0,17}", i) for i in ids)
+                      or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha)):
+                  return "SKIP_IDENTIFIERS"
+              run_id, attempt, number = map(int, ids)
+              run = call("GET", f"{PREFIX}/actions/runs/{run_id}")
+              run_number = run.get("run_number")
+              if not positive(run_number) or not expected_run(run, run_id, attempt, sha, run_number):
+                  return "SKIP_RUN"
+              if len(run["pull_requests"]) != 1: return "SKIP_PR_AMBIGUITY"
+              link = run["pull_requests"][0]
+              if (link["number"] != number or link["head"]["sha"] != sha
+                      or (link["head"].get("repo") or {}).get("id") != REPO_ID or (link["base"].get("repo") or {}).get("id") != REPO_ID
+                      or link["base"]["ref"] != "main"):
+                  return "SKIP_PR_LINK"
+              pr_path = f"{PREFIX}/pulls/{number}"
+              latest_path = f"{PREFIX}/actions/workflows/{WORKFLOW}/runs?event=pull_request&head_sha={sha}&per_page=100"
+              def fresh():
+                  if not current_pr(call("GET", pr_path), number, sha):
+                      return False
+                  listing = call("GET", latest_path)
+                  runs = listing["workflow_runs"]
+                  # run_number increments on a new run; attempt increments on rerun.
+                  numbers = [item.get("run_number") for item in runs]
+                  if (not positive(listing["total_count"]) or listing["total_count"] > 100
+                          or len(runs) != listing["total_count"] or not all(map(positive, numbers))
+                          or len(set(numbers)) != len(numbers)):
+                      return False
+                  latest = max(runs, key=lambda item: item["run_number"])
+                  return (expected_run(latest, run_id, attempt, sha, run_number)
+                          and latest["conclusion"] == run["conclusion"])
+              if not fresh(): return "SKIP_STALE"
+              comments_path = f"{PREFIX}/issues/{number}/comments"
+              comments = call("GET", comments_path + "?per_page=100")
+              if not isinstance(comments, list) or len(comments) >= 100:
+                  return "SKIP_COMMENT_LIMIT"
+              matches = [comment for comment in comments if
+                         (comment.get("user") or {}).get("login") == BOT
+                         and (comment.get("user") or {}).get("id") == BOT_ID
+                         and isinstance(comment.get("body"), str)
+                         and comment["body"].replace("\r\n", "\n").startswith(MARKER + "\n")]
+              if len(matches) > 1: return "SKIP_DUPLICATE"
+              if not matches and run["conclusion"] == "success": return "SKIP_NO_ACTION"
+              label = ("CI reported failure; investigate the required checks." if run["conclusion"] == "failure"
+                       else "CI reported success for this checked commit.")
+              body = f"{MARKER}\n**CommitChisel CI status**\n\n{label}\n\nChecked commit: `{sha}`."
+              if matches and matches[0]["body"].replace("\r\n", "\n") == body: return "SKIP_UNCHANGED"
+              # Recheck before mutation; exact SHA bounds any later race.
+              if not fresh(): return "SKIP_STALE"
+              if matches:
+                  comment_id = matches[0]["id"]
+                  if not positive(comment_id): return "SKIP_COMMENT_ID"
+                  call("PATCH", f"{PREFIX}/issues/comments/{comment_id}", {"body": body})
+                  return "UPDATED"
+              call("POST", comments_path, {"body": body})
+              return "CREATED"
+          if __name__ == "__main__":
+              try:
+                  print(upsert(os.environ, api))
+              except Exception:
+                  raise SystemExit("Sticky status failed closed") from None
+          PY
