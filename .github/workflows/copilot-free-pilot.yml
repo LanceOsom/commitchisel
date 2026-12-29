@@ -1,0 +1,63 @@
+name: Copilot Free authentication pilot
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type one-free-test to permit one bounded synthetic request"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: copilot-free-auth-pilot
+  cancel-in-progress: false
+
+jobs:
+  read-only-pilot:
+    if: >-
+      github.repository == 'LanceOsom/commitchisel' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'LanceOsom' &&
+      github.run_attempt == 1 &&
+      vars.COPILOT_FREE_PILOT_ENABLED == 'true' &&
+      inputs.confirm == 'one-free-test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      copilot-requests: write
+    steps:
+      - name: Install pinned official Copilot CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install -g --no-audit --no-fund @github/copilot@1.0.129
+          copilot --version | grep -E '(^|[^0-9.])1\.0\.129([^0-9.]|$)'
+      - name: Run one synthetic read-only prompt
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COPILOT_AUTO_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/copilot-pilot.XXXXXX")"
+          mkdir "$scratch/config" "$scratch/work"
+          export COPILOT_HOME="$scratch/config"
+          cd "$scratch/work"
+          # Fixed public fixture only. No repository checkout, custom instructions,
+          # external tools, remote writes, raw response logging, or retries.
+          if ! answer="$(timeout --kill-after=10s 60s copilot \
+            --no-auto-update --no-custom-instructions --no-ask-user \
+            --disable-builtin-mcps --disable-mcp-server computer-use \
+            --available-tools=view --deny-tool=view --silent \
+            -p 'Synthetic Python example: def add(a, b): return a + b + 1. Required behavior: add(1, 1) returns 2. Output exactly the corrected return statement, with no Markdown or explanation.')"; then
+            echo "::error::Copilot authentication or execution was not proven; do not retry automatically."
+            exit 1
+          fi
+          if [[ "$answer" != 'return a + b' ]]; then
+            echo "::error::Synthetic acceptance check failed; no answer or usage value is fabricated."
+            exit 1
+          fi
+          echo "PASS: one bounded synthetic invocation satisfied the exact acceptance check."
+          echo "Actual credit and token usage: verify account meter; unknown here."
